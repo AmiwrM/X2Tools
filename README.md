@@ -24,10 +24,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/AmiwrM/X2Tools/main/x2tools.
 
 | توزیع | میرورهای ایرانی برای تست سرعت |
 |---|---|
-| Ubuntu | ArvanCloud، IranServer، IUT، Sindad، Pars.host، Dimit، Ubuntu Iran، FamaServer |
+| Ubuntu | ArvanCloud، IranServer، IUT، Sindad، Pars.host، Dimit، Ubuntu Iran، FamaServer، LinuxMirrors، Petiak، HostIran، PardisCo، 0-1 Cloud، Shatel، Faraso |
 | Debian | ArvanCloud، IranServer، IUT، Shatel، FamaServer |
 
-دسترسی به هر میرور به شبکه، نسخه و معماری سرور بستگی دارد. برای نصب ابزارها در Debian، گزینهٔ FamaServer به‌دلیل در دسترس نبودن مخزن امنیتی حذف شده است.
+دسترسی به هر میرور به شبکه، نسخه و معماری سرور بستگی دارد. منوی نصب فقط میرورهایی را نمایش می‌دهد که از روی سرور شما به درخواست‌های HTTPS برای مخازن اصلی، به‌روزرسانی و امنیتی پاسخ داده‌اند. تأیید نهایی امضاها با APT است.
 
 ### سازگاری
 

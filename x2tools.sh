@@ -3,7 +3,7 @@
 
 export LC_ALL=C SYSTEMD_COLORS=0 SYSTEMD_URLIFY=0
 shopt -s nullglob
-X2_VERSION=1.3.0
+X2_VERSION=1.3.1
 
 choose() {
     local title=$1 number=0 item
@@ -507,7 +507,10 @@ measure_mirror() (
                 head -c "$remaining" > "$sample"
             status=${PIPESTATUS[0]}
             end=$(date +%s%N)
+            # A different compression format cannot fix DNS, TLS or connection failures.
+            case $status in 5|6|7|35|51|60) break 2 ;; esac
             size=$(wc -c < "$sample")
+            if ((status == 28 && size == 0)); then break 2; fi
             ((size >= 65536 && (status == 0 || status == 28 || size == remaining))) || break
             magic=$(od -An -tx1 -N6 "$sample" | tr -d ' \n')
             case "$format:$magic" in xz:fd377a585a00|gz:1f8b*) ;; *) break ;; esac
@@ -747,9 +750,28 @@ install_from_mirror() (
     apt-get "${apt[@]}" --no-remove -y install "${packages[@]}"
 )
 
+probe_archive() {
+    local base=$1 suite=$2 marker
+    marker=$(curl -qfsL --proto '=https' --proto-redir '=https' --connect-timeout 3 --max-time 5 \
+        --range 0-127 "$base/dists/$suite/InRelease" | head -c 64)
+    [[ $marker == '-----BEGIN PGP SIGNED MESSAGE-----'* ]] && return 0
+    # Older releases sometimes use a detached Release.gpg signature.
+    marker=$(curl -qfsL --proto '=https' --proto-redir '=https' --connect-timeout 3 --max-time 5 \
+        --range 0-255 "$base/dists/$suite/Release" | head -c 256)
+    [[ $marker == *'Origin: Ubuntu'* || $marker == *'Origin: Debian'* ]]
+}
+
+probe_install_mirror() {
+    local base=$1 security=$1
+    [[ $distro == debian ]] && security="$base-security"
+    probe_archive "$base" "$codename" &&
+        probe_archive "$base" "$codename-updates" &&
+        probe_archive "$security" "$codename-security"
+}
+
 mirror_menu() {
     local arch root selected index start end measurement speed size elapsed url iran_count
-    local -a names urls results=() sorted=() mirrors=() labels=() install_urls=()
+    local -a names urls results=() sorted=() mirrors=() labels=() install_urls=() probes=()
     require_tools curl:curl dpkg:dpkg apt-get:apt tee:coreutils || return 1
     [[ -s /etc/ssl/certs/ca-certificates.crt ]] || install_missing ca-certificates || return 1
     [[ -x /usr/lib/apt/methods/https ]] || install_missing apt-transport-https || return 1
@@ -769,6 +791,12 @@ mirror_menu() {
     fi
     names+=(FamaServer)
     urls+=("https://mirror.famaserver.com/$root")
+    if [[ $distro == ubuntu ]]; then
+        names+=(LinuxMirrors Petiak HostIran PardisCo '0-1 Cloud' Shatel Faraso)
+        urls+=('https://repo.linuxmirrors.ir/ubuntu' 'https://archive.ubuntu.petiak.ir/ubuntu'
+            'https://ubuntu.hostiran.ir/ubuntuarchive' 'https://mirrors.pardisco.co/ubuntu'
+            'https://mirror.0-1.cloud/ubuntu' 'https://ubuntu.shatel.ir/ubuntu' 'https://mirror.faraso.org/ubuntu')
+    fi
     iran_count=${#urls[@]}
     if [[ $distro == debian ]]; then
         names+=('Debian CDN' 'Debian Archive CDN' 'Debian Old Releases')
@@ -784,12 +812,17 @@ mirror_menu() {
         'Install tools via an Iranian mirror (Python, Docker, Node.js, Go, Git)' || return 0
     selected=$choice
     if ((selected == 4)); then
+        printf 'Checking archive, updates and security indexes for %s...\n' "$codename"
         for ((index=0; index<iran_count; index++)); do
-            # FamaServer carries the Debian archive but not debian-security.
-            [[ ${urls[index]} == https://mirror.famaserver.com/debian ]] && continue
+            probe_install_mirror "${urls[index]}" &
+            probes+=("$!")
+        done
+        for ((index=0; index<iran_count; index++)); do
+            wait "${probes[index]}" || continue
             install_urls+=("${urls[index]}")
             labels+=("${names[index]} - ${urls[index]}")
         done
+        ((${#install_urls[@]})) || { error "No Iranian mirror returned all required indexes for $codename."; return 1; }
         choose 'Temporary installation mirror:' "${labels[@]}" || return 0
         install_from_mirror "${install_urls[choice-1]}"
         return $?
