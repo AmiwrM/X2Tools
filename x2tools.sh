@@ -3,7 +3,23 @@
 
 export LC_ALL=C SYSTEMD_COLORS=0 SYSTEMD_URLIFY=0
 shopt -s nullglob
-X2_VERSION=1.3.1
+X2_VERSION=1.4.0
+X2_DOWNLOAD_URL=https://raw.githubusercontent.com/AmiwrM/X2Tools/main/x2tools.sh
+X2_TEST_SECONDS=10
+
+menu_header() {
+    printf '\n+------------------------------------------+\n'
+    printf '|%-42s|\n' '                 X2Tools' '     DNS  /  APT Mirrors  /  Network'
+    printf '+------------------------------------------+\n'
+}
+
+format_speed() {
+    if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR:-} ]]; then
+        printf -v "$1" '\033[1;36m%.2f MiB/s\033[0m' "$2"
+    else
+        printf -v "$1" '%.2f MiB/s' "$2"
+    fi
+}
 
 choose() {
     local title=$1 number=0 item
@@ -108,6 +124,34 @@ atomic_copy() {
     rm -f -- "$temporary"
     return 1
 }
+
+install_command() (
+    local target=/usr/local/bin/x2tools source=${BASH_SOURCE[0]} staging
+    require_tools mktemp:coreutils grep:grep || return 1
+    if [[ -L $target || ( -e $target && ! -f $target ) ]] ||
+        { [[ -f $target ]] && ! grep -Fxq "X2_DOWNLOAD_URL=$X2_DOWNLOAD_URL" "$target"; }; then
+        error "There is already a different command at $target."
+        return 1
+    fi
+    staging=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$staging"' EXIT
+    if [[ -f $source ]]; then
+        cp -- "$source" "$staging/x2tools" || return 1
+    else
+        # A script opened with Bash process substitution cannot be read a second time.
+        require_tools curl:curl || return 1
+        curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 30 \
+            "$X2_DOWNLOAD_URL" -o "$staging/x2tools" || return 1
+    fi
+    if ! bash -n "$staging/x2tools" ||
+        ! grep -Fxq "X2_DOWNLOAD_URL=$X2_DOWNLOAD_URL" "$staging/x2tools"; then
+        error 'Could not validate the downloaded X2Tools script.'
+        return 1
+    fi
+    mkdir -p -- "${target%/*}" &&
+        atomic_copy "$staging/x2tools" "$target" '' 755 || return 1
+    printf 'Installed %s. Run x2tools to open the menu.\n' "$target"
+)
 
 network_version() {
     local version
@@ -489,40 +533,39 @@ mtu_menu() {
 }
 
 measure_mirror() (
-    local base=$1 sample start end size format status magic total remaining seconds
+    local base=$1 sample start end size format status magic total=0 seconds remaining
     local limit=67108864
+    local duration=$((X2_TEST_SECONDS * 1000000000))
     sample=$(mktemp) || return 1
     trap 'rm -f -- "$sample"' EXIT
+    start=$(date +%s%N)
     for format in xz gz; do
-        total=0
-        start=$(date +%s%N)
-        end=$start
         # Repeat short indexes instead of ranking a single small transfer.
-        while ((end-start < 5000000000 && total < limit)); do
-            remaining=$((limit-total))
-            ((remaining >= 65536)) || break
-            seconds=$(((5000000000-end+start+999999999)/1000000000))
-            curl -qfsL --proto '=https' --proto-redir '=https' --connect-timeout 4 --max-time "$seconds" \
-                --range "0-$((remaining-1))" "$base/dists/$codename/main/binary-$arch/Packages.$format" |
-                head -c "$remaining" > "$sample"
+        while :; do
+            end=$(date +%s%N)
+            remaining=$(((duration-end+start)/1000000))
+            ((remaining > 0)) || break
+            printf -v seconds '%d.%03d' "$((remaining/1000))" "$((remaining%1000))"
+            curl -qfsL --proto '=https' --proto-redir '=https' --connect-timeout "$seconds" --max-time "$seconds" \
+                --range "0-$((limit-1))" "$base/dists/$codename/main/binary-$arch/Packages.$format" |
+                head -c "$limit" > "$sample"
             status=${PIPESTATUS[0]}
             end=$(date +%s%N)
             # A different compression format cannot fix DNS, TLS or connection failures.
             case $status in 5|6|7|35|51|60) break 2 ;; esac
             size=$(wc -c < "$sample")
             if ((status == 28 && size == 0)); then break 2; fi
-            ((size >= 65536 && (status == 0 || status == 28 || size == remaining))) || break
+            ((size >= 65536 && (status == 0 || status == 28 || size == limit))) || break
             magic=$(od -An -tx1 -N6 "$sample" | tr -d ' \n')
             case "$format:$magic" in xz:fd377a585a00|gz:1f8b*) ;; *) break ;; esac
             total=$((total+size))
-            ((status == 0)) || break
+            ((status != 28)) || break
         done
-        ((total > 0)) || continue
-        awk -v size="$total" -v start="$start" -v end="$end" \
-            'BEGIN {elapsed=(end-start)/1000000000; if (elapsed>0) printf "%.4f %.0f %.2f\n", size/1048576/elapsed, size/1024, elapsed; else exit 1}'
-        return $?
+        ((total == 0)) || break
     done
-    return 1
+    ((total > 0)) || return 1
+    awk -v size="$total" -v start="$start" -v end="$end" \
+        'BEGIN {elapsed=(end-start)/1000000000; if (elapsed>0) printf "%.4f %.0f %.2f\n", size/1048576/elapsed, size/1024, elapsed; else exit 1}'
 )
 
 # Only archive URIs and this release's normal APT suites are replaced.
@@ -770,7 +813,7 @@ probe_install_mirror() {
 }
 
 mirror_menu() {
-    local arch root selected index start end measurement speed size elapsed url iran_count
+    local arch root selected index start end measurement speed size elapsed url iran_count speed_label
     local -a names urls results=() sorted=() mirrors=() labels=() install_urls=() probes=()
     require_tools curl:curl dpkg:dpkg apt-get:apt tee:coreutils || return 1
     [[ -s /etc/ssl/certs/ca-certificates.crt ]] || install_missing ca-certificates || return 1
@@ -830,13 +873,14 @@ mirror_menu() {
     start=0 end=${#urls[@]}
     [[ $selected == 1 ]] && end=$iran_count
     [[ $selected == 2 ]] && start=$iran_count
-    printf '\nDownloading indexes for %s / %s (~5 seconds or 64 MiB per mirror):\n' "$codename" "$arch"
+    printf '\nDownloading indexes for %s / %s (up to %s seconds per mirror):\n' "$codename" "$arch" "$X2_TEST_SECONDS"
     for ((index=start; index<end; index++)); do
         url=${urls[index]}
         printf '  %s — %s\n' "${names[index]}" "$url"
         if measurement=$(measure_mirror "$url"); then
             read -r speed size elapsed <<< "$measurement"
-            printf '    %.2f MiB/s | %s KiB | %s s\n' "$speed" "$size" "$elapsed"
+            format_speed speed_label "$speed"
+            printf '    %s | %s KiB | %s s\n' "$speed_label" "$size" "$elapsed"
             results+=("$speed $index")
         else
             printf '    No valid package index downloaded.\n'
@@ -847,8 +891,8 @@ mirror_menu() {
     for measurement in "${sorted[@]}"; do
         read -r speed index <<< "$measurement"
         mirrors+=("${urls[index]}")
-        printf -v speed '%.2f' "$speed"
-        labels+=("${names[index]} — $speed MiB/s")
+        format_speed speed_label "$speed"
+        labels+=("${names[index]} — $speed_label")
     done
     choose 'Select a mirror (fastest first):' "${labels[@]}" || return 0
     apply_mirror "${mirrors[choice-1]}"
@@ -863,7 +907,7 @@ main() {
         return 0
     fi
     if [[ ${1:-} == --help || ${1:-} == -h ]]; then
-        printf 'X2Tools: persistent DNS, APT mirror and MTU settings for Ubuntu and Debian.\nUsage: sudo bash x2tools.sh\n'
+        printf 'X2Tools: persistent DNS, APT mirror and MTU settings for Ubuntu and Debian.\nUsage: sudo x2tools [--version]\nInstall the command: sudo bash x2tools.sh --install\n'
         return 0
     fi
     [[ $(uname -s) == Linux && $EUID == 0 ]] || { error 'Run with sudo on Ubuntu or Debian.'; return 1; }
@@ -875,6 +919,10 @@ main() {
     if [[ $distro != debian && $distro != ubuntu ]]; then
         error 'This script supports Ubuntu and Debian.'
         return 1
+    fi
+    if [[ ${1:-} == --install ]]; then
+        install_command
+        return $?
     fi
     if [[ -z $codename ]]; then
         version_id=${VERSION_ID:-}
@@ -890,12 +938,16 @@ main() {
     systemd_version=$(network_version 2>/dev/null) || systemd_version=0
     exec 9>/run/lock/x2tools.lock || return 1
     flock -n 9 || { error 'X2Tools is already running.'; return 1; }
-    while choose "X2Tools $X2_VERSION | $distro ${codename:-${VERSION_ID:-}}" \
-        'Change DNS (preset or manual)' 'APT mirrors and software installation' 'Change network MTU'; do
+    while :; do
+        menu_header
+        choose "X2Tools $X2_VERSION | $distro ${codename:-${VERSION_ID:-}}" \
+            'Change DNS (preset or manual)' 'APT mirrors and software installation' \
+            'Change network MTU' 'Install the x2tools command' || break
         case $choice in
             1) dns_menu ;;
             2) mirror_menu ;;
             3) mtu_menu ;;
+            4) install_command ;;
         esac
     done
 }
