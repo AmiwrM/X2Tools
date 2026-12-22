@@ -28,13 +28,13 @@ backup_dir() {
 }
 
 atomic_copy() {
-    local source=$1 destination=$2 metadata=$3 temporary
+    local source=$1 destination=$2 metadata=$3 temporary mode=${4:-644}
     temporary=$(mktemp "${destination%/*}/.x2tools-XXXXXXXX") || return 1
     if cat -- "$source" > "$temporary" &&
         if [[ -n $metadata ]]; then
             chown --reference="$metadata" "$temporary" && chmod --reference="$metadata" "$temporary"
         else
-            chmod 644 "$temporary"
+            chmod "$mode" "$temporary"
         fi &&
         mv -fT -- "$temporary" "$destination"; then
         return 0
@@ -232,19 +232,98 @@ save_network() (
     error 'Could not verify the live settings. Previous configuration restored.'
 )
 
+save_file_dns() (
+    local target=$1 method=$2 backup staging answer original='' hook='' hook_written=0
+    if [[ -L $target || ( -e $target && ! -f $target ) ]]; then
+        error "Not a regular DNS configuration file: $target"
+        return 1
+    fi
+    if [[ $method == static ]]; then
+        if mountpoint -q -- "$target"; then
+            error "$target is a mount point. Set persistent DNS through the VPS or container configuration."
+            return 1
+        fi
+        if systemctl is-active --quiet NetworkManager ||
+            pgrep -x 'dhcpcd|udhcpc' >/dev/null ||
+            grep -Eiq '(generated|managed) by (NetworkManager|dhcpcd|resolvconf|cloud-init)' "$target" 2>/dev/null; then
+            error "$target is managed by another service. Configure DNS in that service to keep changes after reboot."
+            return 1
+        fi
+        if command -v dhclient >/dev/null && [[ -d /etc/dhcp/dhclient-enter-hooks.d ]]; then
+            hook=/etc/dhcp/dhclient-enter-hooks.d/x2tools-dns
+            if [[ -e $hook || -L $hook ]]; then
+                if [[ ! -f $hook || -L $hook ]] || ! grep -Fxq '# Managed by X2Tools' "$hook"; then
+                    error "Existing DHCP hook is not managed by X2Tools: $hook"
+                    return 1
+                fi
+                hook=''
+            fi
+        elif pgrep -x dhclient >/dev/null; then
+            error 'dhclient could overwrite DNS and its persistent hook directory is unavailable.'
+            return 1
+        fi
+    fi
+    if ((${#servers[@]} > 3)); then
+        error 'The system resolver uses at most three nameservers. Select up to three.'
+        return 1
+    fi
+    printf 'DNS configuration: %s\n' "$target"
+    [[ -z $hook ]] || printf 'A DHCP hook will keep dhclient from overwriting this file.\n'
+    read -r -p 'Save and apply these DNS servers now? [y/N]: ' answer || return 0
+    [[ $answer == [yY] || ${answer,,} == yes ]] || return 0
+    backup=$(backup_dir) || return 1
+    staging=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$staging"' EXIT
+
+    if [[ -f $target ]]; then
+        original="$backup/${target#/}"
+        mkdir -p -- "${original%/*}" && cp -p -- "$target" "$original" || return 1
+    fi
+    {
+        printf 'nameserver %s\n' "${servers[@]}"
+        if [[ -n $original ]]; then
+            awk '$1 != "nameserver"' "$original"
+        fi
+    } > "$staging/new" || return 1
+    if [[ -n $hook ]]; then
+        cat > "$staging/hook" <<'EOF' || return 1
+#!/bin/sh
+# Managed by X2Tools
+# Do not let ISC dhclient replace the administrator's static resolv.conf.
+if [ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ]; then
+    make_resolv_conf() { :; }
+fi
+EOF
+        atomic_copy "$staging/hook" "$hook" '' 755 || return 1
+        hook_written=1
+    fi
+    if [[ -L $target ]] ||
+        { [[ -n $original ]] && ! cmp -s -- "$original" "$target"; } ||
+        { [[ -z $original ]] && [[ -e $target ]]; } ||
+        ! atomic_copy "$staging/new" "$target" "$original"; then
+        ((hook_written == 0)) || rm -- "$hook"
+        error "Could not safely write DNS configuration. Backup: $backup"
+        return 1
+    fi
+    if [[ $method == resolvconf ]] && ! resolvconf -u; then
+        if cmp -s -- "$staging/new" "$target" && [[ ! -L $target ]]; then
+            if [[ -n $original ]]; then atomic_copy "$original" "$target" "$original" || return 1
+            else rm -- "$target" || return 1
+            fi
+            resolvconf -u || :
+        fi
+        error "Could not update resolvconf. Backup: $backup"
+        return 1
+    fi
+    printf 'DNS saved and applied. Backup directory: %s\n' "$backup"
+)
+
 dns_menu() {
-    local resolver version_section content address input
+    local resolver version_section content address input answer
     local -a servers presets=(
         '1.1.1.1 1.0.0.1' '8.8.8.8 8.8.4.4' '9.9.9.9 149.112.112.112'
         '178.22.122.100 185.51.200.2' '10.202.10.10 10.202.10.11'
     )
-    systemctl is-active --quiet systemd-resolved ||
-        { error 'DNS requires an active systemd-resolved service.'; return 1; }
-    resolver=$(readlink -f /etc/resolv.conf) || return 1
-    case $resolver in
-        /run/systemd/resolve/stub-resolv.conf|/run/systemd/resolve/resolv.conf|/usr/lib/systemd/resolv.conf) ;;
-        *) error '/etc/resolv.conf is not managed by systemd-resolved.'; return 1 ;;
-    esac
     choose 'DNS servers:' 'Enter IPv4 / IPv6 addresses' \
         "Cloudflare (${presets[0]})" "Google (${presets[1]})" "Quad9 (${presets[2]})" \
         "Shecan (${presets[3]})" "Radar Game (${presets[4]})" || return 0
@@ -261,7 +340,30 @@ dns_menu() {
             return 1
         fi
     done
-    select_network || return 0
+    if [[ ! -L /etc/resolv.conf ]]; then
+        save_file_dns /etc/resolv.conf static
+        return $?
+    fi
+    resolver=$(realpath -m /etc/resolv.conf) || return 1
+    case $resolver in
+        /run/systemd/resolve/stub-resolv.conf|/run/systemd/resolve/resolv.conf|/usr/lib/systemd/resolv.conf)
+            select_network || return 0
+            if ! systemctl is-active --quiet systemd-resolved; then
+                printf '/etc/resolv.conf points to systemd-resolved, but the service is inactive.\n'
+                read -r -p 'Enable and start systemd-resolved? [y/N]: ' answer || return 0
+                [[ $answer == [yY] || ${answer,,} == yes ]] || return 0
+                systemctl cat systemd-resolved >/dev/null &&
+                    systemctl enable --now systemd-resolved || return 1
+            fi ;;
+        /run/resolvconf/resolv.conf)
+            if command -v resolvconf >/dev/null && [[ -d /etc/resolvconf/resolv.conf.d ]]; then
+                save_file_dns /etc/resolvconf/resolv.conf.d/head resolvconf
+                return $?
+            fi
+            error 'This resolvconf provider does not expose a supported persistent DNS configuration.'
+            return 1 ;;
+        *) error "Unsupported DNS manager: /etc/resolv.conf points to $resolver"; return 1 ;;
+    esac
     version_section=DHCP
     ((systemd_version >= 249)) && version_section=DHCPv4
     printf -v content '[Network]\nDNS=\nDNS=%s\nDomains=~.\n\n[%s]\nUseDNS=no' "${servers[*]}" "$version_section"
