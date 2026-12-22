@@ -3,7 +3,7 @@
 
 export LC_ALL=C SYSTEMD_COLORS=0 SYSTEMD_URLIFY=0
 shopt -s nullglob
-X2_VERSION=1.2.0
+X2_VERSION=1.3.0
 
 choose() {
     local title=$1 number=0 item
@@ -489,21 +489,33 @@ mtu_menu() {
 }
 
 measure_mirror() (
-    local base=$1 sample start end size format status magic
+    local base=$1 sample start end size format status magic total remaining seconds
+    local limit=67108864
     sample=$(mktemp) || return 1
     trap 'rm -f -- "$sample"' EXIT
     for format in xz gz; do
+        total=0
         start=$(date +%s%N)
-        curl -qfsL --proto '=https' --proto-redir '=https' --connect-timeout 4 --max-time 12 \
-            --range 0-2097151 "$base/dists/$codename/main/binary-$arch/Packages.$format" |
-            head -c 2097152 > "$sample"
-        status=${PIPESTATUS[0]}
-        end=$(date +%s%N)
-        size=$(wc -c < "$sample")
-        ((size > 0 && (status == 0 || size == 2097152))) || continue
-        magic=$(od -An -tx1 -N6 "$sample" | tr -d ' \n')
-        case "$format:$magic" in xz:fd377a585a00|gz:1f8b*) ;; *) continue ;; esac
-        awk -v size="$size" -v start="$start" -v end="$end" \
+        end=$start
+        # Repeat short indexes instead of ranking a single small transfer.
+        while ((end-start < 5000000000 && total < limit)); do
+            remaining=$((limit-total))
+            ((remaining >= 65536)) || break
+            seconds=$(((5000000000-end+start+999999999)/1000000000))
+            curl -qfsL --proto '=https' --proto-redir '=https' --connect-timeout 4 --max-time "$seconds" \
+                --range "0-$((remaining-1))" "$base/dists/$codename/main/binary-$arch/Packages.$format" |
+                head -c "$remaining" > "$sample"
+            status=${PIPESTATUS[0]}
+            end=$(date +%s%N)
+            size=$(wc -c < "$sample")
+            ((size >= 65536 && (status == 0 || status == 28 || size == remaining))) || break
+            magic=$(od -An -tx1 -N6 "$sample" | tr -d ' \n')
+            case "$format:$magic" in xz:fd377a585a00|gz:1f8b*) ;; *) break ;; esac
+            total=$((total+size))
+            ((status == 0)) || break
+        done
+        ((total > 0)) || continue
+        awk -v size="$total" -v start="$start" -v end="$end" \
             'BEGIN {elapsed=(end-start)/1000000000; if (elapsed>0) printf "%.4f %.0f %.2f\n", size/1048576/elapsed, size/1024, elapsed; else exit 1}'
         return $?
     done
@@ -512,7 +524,11 @@ measure_mirror() (
 
 # Only archive URIs and this release's normal APT suites are replaced.
 rewrite_sources() {
-    awk -v distro="$distro" -v suite="$codename" -v mirror="$1" -v mode="$2" '
+    awk -v distro="$distro" -v suite="$codename" -v mirror="$1" -v mode="$2" -v catalog="${urls[*]}" '
+        BEGIN {
+            n=split(catalog,entries," ")
+            for (i=1;i<=n;i++) {sub(/^https?:\/\//,"",entries[i]); known[entries[i]]=1}
+        }
         function eligible(s) {
             return s == suite || s == suite "-updates" || s == suite "-backports" ||
                    s == suite "-proposed" || s == suite "-proposed-updates"
@@ -520,6 +536,7 @@ rewrite_sources() {
         function replacement(uri, base, tail) {
             if (uri !~ /^https?:\/\//) return uri
             base=uri; sub(/^https?:\/\//, "", base); tail=(base ~ /\/$/ ? "/" : ""); sub(/\/$/, "", base)
+            if (base in known) return mirror tail
             if (distro == "ubuntu" &&
                 (base ~ /^(archive\.ubuntu\.com|[a-zA-Z0-9.-]+\.archive\.ubuntu\.com|mirrors\.edge\.kernel\.org|old-releases\.ubuntu\.com|mirror\.iranserver\.com|mirror\.arvancloud\.ir)\/ubuntu$/ ||
                  base ~ /^(ports\.ubuntu\.com|mirrors\.ocf\.berkeley\.edu)\/ubuntu-ports$/)) return mirror tail
@@ -674,9 +691,65 @@ apply_mirror() (
     error "APT update or configuration write failed. Previous sources were restored where possible. Backup: $backup"
 )
 
+install_from_mirror() (
+    local mirror=$1 work key components=main security=$1 answer status
+    local -a packages apt
+    choose 'Install from the distribution archive:' \
+        'Python 3 + pip + venv' 'Docker Engine (docker.io)' 'Docker Compose' \
+        'Node.js + npm' 'Go' 'Git + build tools' || return 0
+    case $choice in
+        1) packages=(python3 python3-pip python3-venv) ;;
+        2) packages=(docker.io) ;;
+        3) packages=(docker-compose) ;;
+        4) packages=(nodejs npm) ;;
+        5) packages=(golang-go) ;;
+        6) packages=(git build-essential) ;;
+    esac
+    key="/usr/share/keyrings/$distro-archive-keyring.gpg"
+    [[ -s $key ]] || install_missing "$distro-archive-keyring" || return 1
+    [[ -s $key ]] || { error "Missing distribution keyring: $key"; return 1; }
+    if [[ $distro == ubuntu ]]; then
+        components='main universe'
+    else
+        security="${mirror%/debian}/debian-security"
+    fi
+    printf 'Temporary APT source: %s (%s + updates + security)\n' "$mirror" "$codename"
+    printf 'System sources will not be edited. APT will verify the distribution signatures.\n'
+    read -r -p 'Fetch package lists and review the installation? [y/N]: ' answer || return 0
+    [[ ${answer,,} == y || ${answer,,} == yes ]] || return 0
+    work=$(mktemp -d /var/tmp/x2tools-apt-XXXXXXXX) || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    mkdir "$work/lists" || return 1
+    chmod 755 "$work" "$work/lists" || return 1
+    {
+        printf 'deb [signed-by=%s] %s %s %s\n' "$key" "$mirror" "$codename" "$components"
+        printf 'deb [signed-by=%s] %s %s-updates %s\n' "$key" "$mirror" "$codename" "$components"
+        printf 'deb [signed-by=%s] %s %s-security %s\n' "$key" "$security" "$codename" "$components"
+    } > "$work/archive.list" || return 1
+    chmod 644 "$work/archive.list" || return 1
+    apt=(-o "Dir::Etc::sourcelist=$work/archive.list" -o Dir::Etc::sourceparts=-
+        -o "Dir::State::lists=$work/lists/" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
+        -o Acquire::Languages=none -o Acquire::Retries=0 -o Acquire::https::Timeout=15
+        -o Acquire::AllowInsecureRepositories=false -o APT::Get::AllowUnauthenticated=false)
+    timeout 300 apt-get "${apt[@]}" -o APT::Update::Error-Mode=any update 2>&1 | tee "$work/update.log"
+    status=${PIPESTATUS[0]}
+    if ((status != 0)) || grep -Eq '^(W: (Failed to fetch|Some index files failed)|Err:)' "$work/update.log"; then
+        error 'Could not refresh all signed indexes. Try another mirror.'
+        return 1
+    fi
+    if [[ ${packages[0]} == docker-compose ]] &&
+        apt-cache "${apt[@]}" show docker-compose-v2 2>/dev/null | grep -q '^Package: docker-compose-v2$'; then
+        packages=(docker-compose-v2)
+    fi
+    apt-get "${apt[@]}" --no-remove -s install "${packages[@]}" || return 1
+    read -r -p "Install ${packages[*]}? [y/N]: " answer || return 0
+    [[ ${answer,,} == y || ${answer,,} == yes ]] || return 0
+    apt-get "${apt[@]}" --no-remove -y install "${packages[@]}"
+)
+
 mirror_menu() {
-    local arch root selected index start end measurement speed size elapsed url
-    local -a names urls results=() sorted=() mirrors=() labels=()
+    local arch root selected index start end measurement speed size elapsed url iran_count
+    local -a names urls results=() sorted=() mirrors=() labels=() install_urls=()
     require_tools curl:curl dpkg:dpkg apt-get:apt tee:coreutils || return 1
     [[ -s /etc/ssl/certs/ca-certificates.crt ]] || install_missing ca-certificates || return 1
     [[ -x /usr/lib/apt/methods/https ]] || install_missing apt-transport-https || return 1
@@ -684,8 +757,19 @@ mirror_menu() {
     [[ $codename =~ ^[a-z0-9-]+$ && $arch =~ ^[a-z0-9-]+$ ]] ||
         { error 'The distribution codename or APT architecture is unknown.'; return 1; }
     root=$distro
-    names=(ArvanCloud IranServer)
-    urls=("https://mirror.arvancloud.ir/$root" "https://mirror.iranserver.com/$root")
+    names=(ArvanCloud IranServer 'IUT / Isfahan')
+    urls=("https://mirror.arvancloud.ir/$root" "https://mirror.iranserver.com/$root" "https://repo.iut.ac.ir/$root")
+    if [[ $distro == ubuntu ]]; then
+        names+=(Sindad Pars.host Dimit 'Ubuntu Iran')
+        urls+=('https://ir.ubuntu.sindad.cloud/ubuntu' 'https://ubuntu.pars.host/ubuntu'
+            'https://mirrors.ubuntu.dimit.cloud/ubuntu' 'https://ir.archive.ubuntu.com/ubuntu')
+    else
+        names+=(Shatel)
+        urls+=('https://mirror.shatel.ir/debian')
+    fi
+    names+=(FamaServer)
+    urls+=("https://mirror.famaserver.com/$root")
+    iran_count=${#urls[@]}
     if [[ $distro == debian ]]; then
         names+=('Debian CDN' 'Debian Archive CDN' 'Debian Old Releases')
         urls+=('https://deb.debian.org/debian' 'https://ftp.debian.org/debian' 'https://archive.debian.org/debian')
@@ -696,12 +780,24 @@ mirror_menu() {
         names+=('Ubuntu Ports' 'Ubuntu Ports / Berkeley')
         urls+=('https://ports.ubuntu.com/ubuntu-ports' 'https://mirrors.ocf.berkeley.edu/ubuntu-ports')
     fi
-    choose 'Mirror category:' 'Iran' 'International' 'Compare all mirrors' || return 0
+    choose 'Mirrors and packages:' 'Benchmark Iran' 'Benchmark international' 'Compare all mirrors' \
+        'Install tools via an Iranian mirror (Python, Docker, Node.js, Go, Git)' || return 0
     selected=$choice
+    if ((selected == 4)); then
+        for ((index=0; index<iran_count; index++)); do
+            # FamaServer carries the Debian archive but not debian-security.
+            [[ ${urls[index]} == https://mirror.famaserver.com/debian ]] && continue
+            install_urls+=("${urls[index]}")
+            labels+=("${names[index]} - ${urls[index]}")
+        done
+        choose 'Temporary installation mirror:' "${labels[@]}" || return 0
+        install_from_mirror "${install_urls[choice-1]}"
+        return $?
+    fi
     start=0 end=${#urls[@]}
-    [[ $selected == 1 ]] && end=2
-    [[ $selected == 2 ]] && start=2
-    printf '\nDownloading package indexes for %s / %s (up to 2 MiB per mirror):\n' "$codename" "$arch"
+    [[ $selected == 1 ]] && end=$iran_count
+    [[ $selected == 2 ]] && start=$iran_count
+    printf '\nDownloading indexes for %s / %s (~5 seconds or 64 MiB per mirror):\n' "$codename" "$arch"
     for ((index=start; index<end; index++)); do
         url=${urls[index]}
         printf '  %s — %s\n' "${names[index]}" "$url"
@@ -762,7 +858,7 @@ main() {
     exec 9>/run/lock/x2tools.lock || return 1
     flock -n 9 || { error 'X2Tools is already running.'; return 1; }
     while choose "X2Tools $X2_VERSION | $distro ${codename:-${VERSION_ID:-}}" \
-        'Change DNS (preset or manual)' 'Benchmark and change APT mirror' 'Change network MTU'; do
+        'Change DNS (preset or manual)' 'APT mirrors and software installation' 'Change network MTU'; do
         case $choice in
             1) dns_menu ;;
             2) mirror_menu ;;
