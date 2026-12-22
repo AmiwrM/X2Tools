@@ -1,6 +1,6 @@
 # X2Tools
 
-ابزار منودار برای تنظیم دائمی DNS، میرور APT و MTU در سرورهای Ubuntu و Debian.
+ابزار Bash با منوی انگلیسی برای تنظیم دائمی DNS، میرور APT و MTU در سرورهای Ubuntu و Debian. به Python نیاز ندارد.
 
 - **DNS:** ورود دستی IPv4 و IPv6 یا انتخاب DNS آماده
 - **میرور APT:** تست سرعت دانلود از میرورهای ایرانی و خارجی و انتخاب بر اساس نتیجه
@@ -9,7 +9,12 @@
 ## اجرای یک‌خطی
 
 ```bash
-(tmp=$(mktemp) && trap 'rm -f -- "$tmp"' EXIT && curl -fsSL 'https://raw.githubusercontent.com/AmiwrM/X2Tools/main/x2tools.py' -o "$tmp" && sudo python3 "$tmp")
+(tmp=$(mktemp) && trap 'rm -f -- "$tmp"' EXIT && curl -fsSL 'https://raw.githubusercontent.com/AmiwrM/X2Tools/main/x2tools.sh' -o "$tmp" && sudo bash "$tmp")
 ```
 
-به `curl`، `python3` و دسترسی `sudo` نیاز است. تغییر DNS و MTU برای شبکه‌های تحت مدیریت `systemd-networkd` است؛ گزینهٔ DNS به `systemd-resolved` هم نیاز دارد. تغییرات DNS و MTU را می‌توان فوری اعمال کرد یا برای ریستارت بعدی ذخیره کرد.
+به `bash`، `curl` و دسترسی `sudo` نیاز است. اگر `sudo` روی سرور نصب نیست و با کاربر `root` وارد شده‌ای، `sudo` را از دستور حذف کن.
+
+### سازگاری
+
+- **Ubuntu 16.04 تا 26.10 و Debian 9 تا 13:** هر دو قالب مخازن APT (`.list` و `.sources`) پشتیبانی می‌شوند. در نسخه‌های قدیمی APT ممکن است بستهٔ `apt-transport-https` لازم باشد. توزیع‌های خارج از چرخهٔ پشتیبانی ممکن است به مخزن آرشیوی نیاز داشته باشند یا به‌دلیل مخازن منقضی نتوانند `apt-get update` را کامل کنند.
+- **DNS و MTU:** برای رابط‌هایی که با `systemd-networkd` مدیریت می‌شوند. DNS به `systemd-resolved` هم نیاز دارد. تغییرات را می‌توان فوری اعمال کرد یا برای ریستارت بعدی ذخیره کرد.

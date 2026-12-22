@@ -1,0 +1,590 @@
+#!/usr/bin/env bash
+# Persistent DNS, APT mirror and MTU settings for Ubuntu and Debian.
+
+export LC_ALL=C SYSTEMD_COLORS=0 SYSTEMD_URLIFY=0
+shopt -s nullglob
+
+choose() {
+    local title=$1 number=0 item
+    shift
+    printf '\n%s\n' "$title"
+    for item in "$@"; do
+        printf '  %d) %s\n' "$((++number))" "$item"
+    done
+    printf '  0) Back / Exit\n'
+    while IFS= read -r -p 'Choice: ' choice; do
+        [[ -z $choice || $choice == 0 ]] && return 1
+        [[ $choice =~ ^[1-9][0-9]{0,2}$ ]] && ((choice <= number)) && return 0
+        printf 'Enter a number from the menu.\n'
+    done
+    return 1
+}
+
+error() { printf 'Error: %s\n' "$*" >&2; return 1; }
+
+backup_dir() {
+    (umask 077; mkdir -p /var/backups/x2tools) || return 1
+    mktemp -d "/var/backups/x2tools/$(date +%Y%m%d-%H%M%S)-XXXXXXXX"
+}
+
+atomic_copy() {
+    local source=$1 destination=$2 metadata=$3 temporary
+    temporary=$(mktemp "${destination%/*}/.x2tools-XXXXXXXX") || return 1
+    if cat -- "$source" > "$temporary" &&
+        if [[ -n $metadata ]]; then
+            chown --reference="$metadata" "$temporary" && chmod --reference="$metadata" "$temporary"
+        else
+            chmod 644 "$temporary"
+        fi &&
+        mv -fT -- "$temporary" "$destination"; then
+        return 0
+    fi
+    rm -f -- "$temporary"
+    return 1
+}
+
+network_version() {
+    local version
+    version=$(systemctl --version | awk 'NR == 1 {print $2}')
+    [[ $version =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "$version"
+}
+
+select_network() {
+    local device profile i
+    local -a profiles=() labels=()
+    systemctl is-active --quiet systemd-networkd ||
+        { error 'This option requires an active systemd-networkd service.'; return 1; }
+    interfaces=()
+    for device in /sys/class/net/*; do
+        device=${device##*/}
+        [[ $device == lo ]] && continue
+        profile=$(networkctl --no-pager status -- "$device" 2>/dev/null |
+            sed -n 's/^[[:space:]]*Network File:[[:space:]]*\(\/[^[:space:]]*\.network\)[[:space:]]*$/\1/p')
+        [[ -n $profile ]] || continue
+        for ((i=0; i<${#profiles[@]}; i++)); do
+            [[ ${profiles[i]} == "$profile" ]] && break
+        done
+        profiles[i]=$profile
+        interfaces[i]="${interfaces[i]:+${interfaces[i]} }$device"
+    done
+    ((${#profiles[@]})) || { error 'No managed networkd interface was found.'; return 1; }
+    for ((i=0; i<${#profiles[@]}; i++)); do
+        labels+=("${interfaces[i]} — ${profiles[i]##*/}")
+    done
+    choose 'Network profile (all matching interfaces are affected):' "${labels[@]}" || return 1
+    profile=${profiles[choice-1]}
+    case $profile in
+        /run/systemd/network/10-netplan-*.network) ;;
+        /run/*) error "Cannot guarantee persistence for runtime profile: $profile"; return 1 ;;
+    esac
+    network_file=$profile
+    network_dir="/etc/systemd/network/${profile##*/}.d"
+    read -r -a network_devices <<< "${interfaces[choice-1]}"
+}
+
+reload_network() {
+    if ((systemd_version >= 244)); then
+        networkctl reload
+    else
+        systemctl restart systemd-networkd
+    fi
+}
+
+normalize_ip() {
+    local address=${1,,} v4 part group left right index zeros
+    local -a octets=() first=() last=() groups=()
+    if [[ $address == *.* ]]; then
+        v4=${address##*:}
+        [[ $v4 =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+        IFS=. read -r -a octets <<< "$v4"
+        for part in "${octets[@]}"; do
+            ((part <= 255)) || return 1
+        done
+        if [[ $address != *:* ]]; then
+            printf '%s\n' "$v4"
+            return 0
+        fi
+        printf -v group '%x:%x' "$((octets[0]*256+octets[1]))" "$((octets[2]*256+octets[3]))"
+        address="${address%:*}:$group"
+    fi
+    if [[ $address == *::* ]]; then
+        left=${address%%::*}
+        right=${address#*::}
+        [[ $left != :* && $left != *: && $right != :* && $right != *: && $right != *::* ]] || return 1
+        IFS=: read -r -a first <<< "$left"
+        IFS=: read -r -a last <<< "$right"
+        zeros=$((8-${#first[@]}-${#last[@]}))
+        ((zeros > 0)) || return 1
+        groups=("${first[@]}")
+        for ((index=0; index<zeros; index++)); do groups+=(0); done
+        groups+=("${last[@]}")
+    else
+        [[ $address != :* && $address != *: ]] || return 1
+        IFS=: read -r -a groups <<< "$address"
+        ((${#groups[@]} == 8)) || return 1
+    fi
+    for group in "${groups[@]}"; do
+        [[ $group =~ ^[0-9a-f]{1,4}$ ]] || return 1
+    done
+    printf -v address '%04x:' "${groups[@]/#/0x}"
+    printf '%s\n' "${address%:}"
+}
+
+network_matches() {
+    local device active actual server normalized
+    local -a listed=() configured=()
+    for device in "${network_devices[@]}"; do
+        if [[ $kind == mtu ]]; then
+            IFS= read -r actual < "/sys/class/net/$device/mtu" || return 1
+            [[ $actual == "$mtu" ]] || return 1
+        else
+            if command -v resolvectl >/dev/null; then
+                active=$(resolvectl dns "$device") || return 1
+                active=${active#*:}
+            else
+                active=$(networkctl --no-pager status -- "$device" |
+                    awk '/^[[:space:]]*DNS: / {column=match($0,/DNS:/)+5; print substr($0,column); next}
+                         column && match($0,/[^[:space:]]/) != column {exit}
+                         column {print}')
+            fi
+            read -r -a listed <<< "${active//$'\n'/ }"
+            configured=()
+            for actual in "${listed[@]}"; do
+                normalized=$(normalize_ip "$actual") || continue
+                configured+=("$normalized")
+            done
+            for server in "${servers[@]}"; do
+                normalized=$(normalize_ip "$server") || return 1
+                [[ " ${configured[*]} " == *" $normalized "* ]] || return 1
+            done
+        fi
+    done
+}
+
+save_network() (
+    local kind=$1 content=$2 target="$network_dir/zz-x2tools-$1.conf"
+    local backup original='' staging mode attempt device index metadata=''
+    local interrupted=0
+    if ((systemd_version < 232)); then
+        target="/etc/systemd/network/${network_file##*/}"
+    fi
+    printf '\nPersistent configuration: %s\n' "$target"
+    choose 'When should network changes take effect?' 'Save for next reboot' \
+        'Save and apply now (may disconnect SSH)' || return 0
+    mode=$choice
+    if [[ -L $target || ( -e $target && ! -f $target ) ]]; then
+        error "Not a regular file: $target"
+        return 1
+    fi
+    backup=$(backup_dir) || return 1
+    staging=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$staging"' EXIT
+    trap 'interrupted=1' INT TERM
+    if ((systemd_version < 232)); then
+        # Older networkd reads no .network.d files; preserve the base profile.
+        local begin="# BEGIN X2Tools $kind" end="# END X2Tools $kind"
+        awk -v begin="$begin" -v end="$end" '
+            $0 == begin {skip=1; next} $0 == end {skip=0; next} !skip {print}
+        ' "$network_file" > "$staging/new" || return 1
+        printf '\n%s\n%s\n%s\n' "$begin" "$content" "$end" >> "$staging/new" || return 1
+        metadata=$network_file
+    else
+        printf '%s\n' "$content" > "$staging/new" || return 1
+    fi
+    if [[ -e $target ]]; then
+        original="$backup/${target#/}"
+        mkdir -p -- "${original%/*}" && cp -p -- "$target" "$original" || return 1
+        metadata=$original
+    fi
+    mkdir -p -- "${target%/*}" && atomic_copy "$staging/new" "$target" "$metadata" || return 1
+    printf 'Backup directory: %s\n' "$backup"
+    if ((mode == 1 && !interrupted)); then
+        printf 'Saved for the next reboot.\n'
+        return 0
+    fi
+    if ((!interrupted)) && reload_network; then
+        for ((attempt=0; attempt<12; attempt++)); do
+            ((interrupted)) && break
+            if network_matches; then
+                printf 'Saved and applied.\n'
+                return 0
+            fi
+            sleep 1
+        done
+    fi
+    if ! cmp -s -- "$staging/new" "$target"; then
+        error "Configuration changed concurrently. Backup: $backup"
+        return 1
+    fi
+    if [[ -n $original ]]; then
+        atomic_copy "$original" "$target" "$original" || return 1
+    else
+        rm -- "$target" || return 1
+    fi
+    reload_network || return 1
+    if [[ $kind == mtu ]]; then
+        for index in "${!network_devices[@]}"; do
+            device=${network_devices[index]}
+            ip link set dev "$device" mtu "${previous_mtu[index]}" || return 1
+        done
+    fi
+    error 'Could not verify the live settings. Previous configuration restored.'
+)
+
+dns_menu() {
+    local resolver version_section content address input
+    local -a servers presets=(
+        '1.1.1.1 1.0.0.1' '8.8.8.8 8.8.4.4' '9.9.9.9 149.112.112.112'
+        '178.22.122.100 185.51.200.2' '10.202.10.10 10.202.10.11'
+    )
+    systemctl is-active --quiet systemd-resolved ||
+        { error 'DNS requires an active systemd-resolved service.'; return 1; }
+    resolver=$(readlink -f /etc/resolv.conf) || return 1
+    case $resolver in
+        /run/systemd/resolve/stub-resolv.conf|/run/systemd/resolve/resolv.conf|/usr/lib/systemd/resolv.conf) ;;
+        *) error '/etc/resolv.conf is not managed by systemd-resolved.'; return 1 ;;
+    esac
+    choose 'DNS servers:' 'Enter IPv4 / IPv6 addresses' \
+        "Cloudflare (${presets[0]})" "Google (${presets[1]})" "Quad9 (${presets[2]})" \
+        "Shecan (${presets[3]})" "Radar Game (${presets[4]})" || return 0
+    if ((choice == 1)); then
+        read -r -p 'DNS addresses (space or comma separated): ' input || return 0
+    else
+        input=${presets[choice-2]}
+    fi
+    read -r -a servers <<< "${input//,/ }"
+    ((${#servers[@]})) || return 0
+    for address in "${servers[@]}"; do
+        if ! normalize_ip "$address" >/dev/null; then
+            error "Invalid IP address: $address"
+            return 1
+        fi
+    done
+    select_network || return 0
+    version_section=DHCP
+    ((systemd_version >= 249)) && version_section=DHCPv4
+    printf -v content '[Network]\nDNS=\nDNS=%s\nDomains=~.\n\n[%s]\nUseDNS=no' "${servers[*]}" "$version_section"
+    if ((systemd_version >= 232)); then
+        content+=$'\n\n[IPv6AcceptRA]\nUseDNS=no'
+    fi
+    if ((systemd_version >= 245)); then
+        content+=$'\n\n[DHCPv6]\nUseDNS=no'
+    fi
+    save_network dns "$content"
+}
+
+mtu_menu() {
+    local device value mtu version_section content limits lower upper minimum=1280 maximum=65535
+    local -a previous_mtu=()
+    select_network || return 0
+    for device in "${network_devices[@]}"; do
+        IFS= read -r value < "/sys/class/net/$device/mtu" || return 1
+        previous_mtu+=("$value")
+        printf 'Current MTU (%s): %s\n' "$device" "$value"
+        limits=$(ip -details link show dev "$device" | awk '
+            {for (i=1;i<NF;i++) {
+                if ($i=="minmtu") lower=$(i+1)
+                if ($i=="maxmtu") upper=$(i+1)
+            }}
+            END {print lower+0, upper+0}')
+        read -r lower upper <<< "$limits"
+        if ((lower > minimum)); then minimum=$lower; fi
+        if ((upper > 0 && upper < maximum)); then maximum=$upper; fi
+    done
+    if ((minimum > maximum)); then
+        error 'The interfaces have no common MTU that supports IPv6.'
+        return 1
+    fi
+    read -r -p "New MTU ($minimum-$maximum; blank to go back): " value || return 0
+    [[ -n $value ]] || return 0
+    if [[ ! $value =~ ^[0-9]{4,5}$ ]] || ((10#$value < minimum || 10#$value > maximum)); then
+        error 'MTU is out of range.'
+        return 1
+    fi
+    mtu=$((10#$value))
+    version_section=DHCP
+    ((systemd_version >= 249)) && version_section=DHCPv4
+    printf -v content '[Link]\nMTUBytes=%s\n\n[%s]\nUseMTU=no' "$mtu" "$version_section"
+    save_network mtu "$content"
+}
+
+measure_mirror() (
+    local base=$1 sample start end size format status magic
+    sample=$(mktemp) || return 1
+    trap 'rm -f -- "$sample"' EXIT
+    for format in xz gz; do
+        start=$(date +%s%N)
+        curl -qfsL --proto '=https' --proto-redir '=https' --connect-timeout 4 --max-time 12 \
+            --range 0-2097151 "$base/dists/$codename/main/binary-$arch/Packages.$format" |
+            head -c 2097152 > "$sample"
+        status=${PIPESTATUS[0]}
+        end=$(date +%s%N)
+        size=$(wc -c < "$sample")
+        ((size > 0 && (status == 0 || size == 2097152))) || continue
+        magic=$(od -An -tx1 -N6 "$sample" | tr -d ' \n')
+        case "$format:$magic" in xz:fd377a585a00|gz:1f8b*) ;; *) continue ;; esac
+        awk -v size="$size" -v start="$start" -v end="$end" \
+            'BEGIN {elapsed=(end-start)/1000000000; if (elapsed>0) printf "%.4f %.0f %.2f\n", size/1048576/elapsed, size/1024, elapsed; else exit 1}'
+        return $?
+    done
+    return 1
+)
+
+# Only archive URIs and this release's normal APT suites are replaced.
+rewrite_sources() {
+    awk -v distro="$distro" -v suite="$codename" -v mirror="$1" -v mode="$2" '
+        function eligible(s) {
+            return s == suite || s == suite "-updates" || s == suite "-backports" ||
+                   s == suite "-proposed" || s == suite "-proposed-updates"
+        }
+        function replacement(uri, base, tail) {
+            if (uri !~ /^https?:\/\//) return uri
+            base=uri; sub(/^https?:\/\//, "", base); tail=(base ~ /\/$/ ? "/" : ""); sub(/\/$/, "", base)
+            if (distro == "ubuntu" &&
+                (base ~ /^(archive\.ubuntu\.com|[a-zA-Z0-9.-]+\.archive\.ubuntu\.com|mirrors\.edge\.kernel\.org|old-releases\.ubuntu\.com|mirror\.iranserver\.com|mirror\.arvancloud\.ir)\/ubuntu$/ ||
+                 base ~ /^(ports\.ubuntu\.com|mirrors\.ocf\.berkeley\.edu)\/ubuntu-ports$/)) return mirror tail
+            if (distro == "debian" &&
+                base ~ /^(deb\.debian\.org|ftp\.debian\.org|ftp\.[a-zA-Z0-9]+\.debian\.org|archive\.debian\.org|mirror\.iranserver\.com|mirror\.arvancloud\.ir)\/debian$/) return mirror tail
+            return uri
+        }
+        function rewrite_uris(s, result, word) {
+            result=""
+            while (match(s, /[^ \t\r]+/)) {
+                word=substr(s,RSTART,RLENGTH)
+                result=result substr(s,1,RSTART-1) replacement(word)
+                s=substr(s,RSTART+RLENGTH)
+            }
+            return result s
+        }
+        function flush( i,j,n,list,field,normal,other,enabled,v,changed,heading) {
+            field=""; normal=""; other=""; enabled="yes"; changed=0
+            for (i=1;i<=count;i++) {
+                v=lines[i]; sub(/\r$/, "", v)
+                if (v ~ /^#/) continue
+                if (v !~ /^[ \t]/) {
+                    if (v !~ /^[^:]+:/) {field=""; continue}
+                    field=tolower(substr(v,1,index(v,":")-1))
+                    v=substr(v,index(v,":")+1)
+                }
+                gsub(/^[ \t]+|[ \t]+$/, "", v)
+                if (field == "enabled" && length(v)) enabled=tolower(v)
+                if (field == "suites") {
+                    n=split(v,list,/[ \t]+/)
+                    for (j=1;j<=n;j++) {
+                        if (eligible(list[j])) normal=normal " " list[j]
+                        else if (length(list[j])) other=other " " list[j]
+                    }
+                }
+                if (field == "uris" && rewrite_uris(v) != v) changed=1
+            }
+            if (enabled == "no" || !changed || !length(normal)) {
+                for (i=1;i<=count;i++) print lines[i]
+            } else {
+                field=""
+                for (i=1;i<=count;i++) {
+                    v=lines[i]
+                    if (v ~ /^#/) {print v; continue}
+                    heading=(v !~ /^[ \t]/)
+                    if (heading) field=tolower(substr(v,1,index(v,":")-1))
+                    if (field == "suites" && length(other)) {
+                        if (heading) print "Suites:" normal
+                    } else if (field == "uris") {
+                        if (heading) print substr(v,1,index(v,":")) rewrite_uris(substr(v,index(v,":")+1))
+                        else print rewrite_uris(v)
+                    } else print v
+                }
+                if (length(other)) {
+                    print ""; field=""
+                    for (i=1;i<=count;i++) {
+                        v=lines[i]
+                        if (v ~ /^#/) {print v; continue}
+                        heading=(v !~ /^[ \t]/)
+                        if (heading) field=tolower(substr(v,1,index(v,":")-1))
+                        if (field != "suites") print v
+                        else if (heading) print "Suites:" other
+                    }
+                }
+            }
+            count=0
+        }
+        mode == "list" {
+            if (match($0,/^[ \t]*deb(-src)?[ \t]+(\[[^]]*\][ \t]+)?/)) {
+                prefix=substr($0,1,RLENGTH); body=substr($0,RLENGTH+1)
+                if (match(body,/^[^ \t]+[ \t]+[^ \t\r]+/)) {
+                    split(substr(body,1,RLENGTH),parts,/[ \t]+/)
+                    if (eligible(parts[2])) {
+                        uri=replacement(parts[1])
+                        if (uri != parts[1]) $0=prefix uri substr(body,length(parts[1])+1)
+                    }
+                }
+            }
+            print; next
+        }
+        /^[ \t\r]*$/ {flush(); print; next}
+        {lines[++count]=$0}
+        END {if (mode != "list") flush()}
+    ' "$3"
+}
+
+apply_mirror() (
+    local mirror=$1 path index backup staging status=0 answer interrupted=0
+    local -a paths=() written=()
+    staging=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$staging"' EXIT
+    trap 'interrupted=1' INT TERM
+    for path in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+        [[ -f $path ]] || continue
+        [[ ${path##*/} =~ ^[a-zA-Z0-9_.-]+\.(list|sources)$ ]] || continue
+        index=${#paths[@]}
+        # Compare normalized AWK output on both sides so a missing final newline
+        # does not make an otherwise untouched file look like a changed source.
+        rewrite_sources "$mirror" "${path##*.}" "$path" > "$staging/new-$index" || return 1
+        awk '{print}' "$path" > "$staging/check" || return 1
+        if ! cmp -s "$staging/check" "$staging/new-$index"; then
+            [[ ! -L $path ]] || { error "Not a regular file: $path"; return 1; }
+            cp -p -- "$path" "$staging/original-$index" || return 1
+            paths+=("$path")
+        fi
+    done
+    if ((${#paths[@]} == 0)); then
+        printf 'No matching archive source needs to be changed.\n'
+        return 0
+    fi
+    printf '\nSelected mirror: %s\nFiles:\n' "$mirror"
+    printf '  %s\n' "${paths[@]}"
+    read -r -p 'Change the mirror and run apt-get update? [y/N]: ' answer || return 0
+    [[ $answer == [yY] || ${answer,,} == yes ]] || return 0
+    backup=$(backup_dir) || return 1
+    for index in "${!paths[@]}"; do
+        path=${paths[index]}
+        mkdir -p -- "$backup${path%/*}" && cp -p -- "$staging/original-$index" "$backup$path" || return 1
+    done
+    printf 'Backup directory: %s\n' "$backup"
+    for index in "${!paths[@]}"; do
+        path=${paths[index]}
+        if ((interrupted)) || [[ -L $path ]] || ! cmp -s -- "$path" "$staging/original-$index" ||
+            ! atomic_copy "$staging/new-$index" "$path" "$backup$path"; then
+            status=1
+            break
+        fi
+        written+=("$index")
+    done
+    if ((status == 0)); then
+        timeout 300 apt-get -o APT::Update::Error-Mode=any -o APT::Get::List-Cleanup=false \
+            -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=0 \
+            update 2>&1 | tee "$staging/update.log"
+        status=${PIPESTATUS[0]}
+        # Older APT versions can return 0 even when a download failed.
+        if grep -Eq '^(W: (Failed to fetch|Some index files failed)|Err:)' "$staging/update.log"; then
+            status=1
+        fi
+    fi
+    ((interrupted)) && status=1
+    if ((status == 0)); then
+        printf 'Mirror saved and package lists updated.\n'
+        return 0
+    fi
+    for index in "${written[@]}"; do
+        path=${paths[index]}
+        if [[ -L $path ]] || ! cmp -s -- "$path" "$staging/new-$index" ||
+            ! atomic_copy "$backup$path" "$path" "$backup$path"; then
+            printf 'Could not restore %s; backup: %s\n' "$path" "$backup$path" >&2
+        fi
+    done
+    error "APT update or configuration write failed. Previous sources were restored where possible. Backup: $backup"
+)
+
+mirror_menu() {
+    local arch root selected index start end measurement speed size elapsed url
+    local -a names urls results=() sorted=() mirrors=() labels=()
+    command -v curl >/dev/null || { error 'curl is required for mirror testing.'; return 1; }
+    arch=$(dpkg --print-architecture) || return 1
+    [[ $codename =~ ^[a-z0-9-]+$ && $arch =~ ^[a-z0-9-]+$ ]] ||
+        { error 'The distribution codename or APT architecture is unknown.'; return 1; }
+    root=$distro
+    names=(ArvanCloud IranServer)
+    urls=("https://mirror.arvancloud.ir/$root" "https://mirror.iranserver.com/$root")
+    if [[ $distro == debian ]]; then
+        names+=('Debian CDN' 'Debian Archive CDN' 'Debian Old Releases')
+        urls+=('https://deb.debian.org/debian' 'https://ftp.debian.org/debian' 'https://archive.debian.org/debian')
+    elif [[ $arch == amd64 || $arch == i386 ]]; then
+        names+=('Ubuntu Archive' 'Kernel.org' 'Ubuntu Old Releases')
+        urls+=('https://archive.ubuntu.com/ubuntu' 'https://mirrors.edge.kernel.org/ubuntu' 'https://old-releases.ubuntu.com/ubuntu')
+    else
+        names+=('Ubuntu Ports' 'Ubuntu Ports / Berkeley')
+        urls+=('https://ports.ubuntu.com/ubuntu-ports' 'https://mirrors.ocf.berkeley.edu/ubuntu-ports')
+    fi
+    choose 'Mirror category:' 'Iran' 'International' 'Compare all mirrors' || return 0
+    selected=$choice
+    start=0 end=${#urls[@]}
+    [[ $selected == 1 ]] && end=2
+    [[ $selected == 2 ]] && start=2
+    printf '\nDownloading package indexes for %s / %s (up to 2 MiB per mirror):\n' "$codename" "$arch"
+    for ((index=start; index<end; index++)); do
+        url=${urls[index]}
+        printf '  %s — %s\n' "${names[index]}" "$url"
+        if measurement=$(measure_mirror "$url"); then
+            read -r speed size elapsed <<< "$measurement"
+            printf '    %.2f MiB/s | %s KiB | %s s\n' "$speed" "$size" "$elapsed"
+            results+=("$speed $index")
+        else
+            printf '    No valid package index downloaded.\n'
+        fi
+    done
+    ((${#results[@]})) || return 0
+    mapfile -t sorted < <(printf '%s\n' "${results[@]}" | sort -nr)
+    for measurement in "${sorted[@]}"; do
+        read -r speed index <<< "$measurement"
+        mirrors+=("${urls[index]}")
+        printf -v speed '%.2f' "$speed"
+        labels+=("${names[index]} — $speed MiB/s")
+    done
+    choose 'Select a mirror (fastest first):' "${labels[@]}" || return 0
+    apply_mirror "${mirrors[choice-1]}"
+}
+
+main() {
+    local choice distro codename systemd_version version_id
+    local network_dir network_file
+    local -a network_devices interfaces
+    if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+        printf 'X2Tools: persistent DNS, APT mirror and MTU settings for Ubuntu and Debian.\nUsage: sudo bash x2tools.sh\n'
+        return 0
+    fi
+    [[ $(uname -s) == Linux && $EUID == 0 ]] || { error 'Run with sudo on Ubuntu or Debian.'; return 1; }
+    [[ -r /etc/os-release ]] || { error 'Cannot identify the operating system.'; return 1; }
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    distro=${ID:-}
+    codename=${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}
+    if [[ $distro != debian && $distro != ubuntu ]]; then
+        error 'This script supports Ubuntu and Debian.'
+        return 1
+    fi
+    if [[ -z $codename ]]; then
+        version_id=${VERSION_ID:-}
+        case "$distro:$version_id" in
+            debian:8) codename=jessie ;;
+            debian:9) codename=stretch ;;
+            debian:10) codename=buster ;;
+            ubuntu:14.04) codename=trusty ;;
+            ubuntu:16.04) codename=xenial ;;
+        esac
+    fi
+    systemd_version=$(network_version) || systemd_version=0
+    exec 9>/run/lock/x2tools.lock || return 1
+    flock -n 9 || { error 'X2Tools is already running.'; return 1; }
+    while choose "X2Tools | $distro ${codename:-${VERSION_ID:-}}" \
+        'Change DNS (preset or manual)' 'Benchmark and change APT mirror' 'Change network MTU'; do
+        case $choice in
+            1) dns_menu ;;
+            2) mirror_menu ;;
+            3) mtu_menu ;;
+        esac
+    done
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi
