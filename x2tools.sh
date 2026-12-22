@@ -3,6 +3,7 @@
 
 export LC_ALL=C SYSTEMD_COLORS=0 SYSTEMD_URLIFY=0
 shopt -s nullglob
+X2_VERSION=1.2.0
 
 choose() {
     local title=$1 number=0 item
@@ -21,6 +22,71 @@ choose() {
 }
 
 error() { printf 'Error: %s\n' "$*" >&2; return 1; }
+
+install_missing() {
+    local -a apt=(apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=8
+        -o Acquire::https::Timeout=8 -o DPkg::Lock::Timeout=10)
+    local -a install=(-y --no-install-recommends --no-remove install)
+    printf 'Missing prerequisites: %s\n' "$*"
+    if ! command -v apt-get >/dev/null || ! command -v timeout >/dev/null; then
+        error 'Automatic installation requires apt-get and timeout.'
+        return 1
+    fi
+    # Test the actual package sources before making any package changes.
+    if ! timeout 90 "${apt[@]}" --download-only "${install[@]}" "$@" </dev/null; then
+        printf 'Refreshing APT indexes and retrying once...\n'
+        timeout 90 "${apt[@]}" update </dev/null || :
+        timeout 90 "${apt[@]}" --download-only "${install[@]}" "$@" </dev/null ||
+            { error "APT could not fetch $*. Check DNS, repository access and APT locks."; return 1; }
+    fi
+    DEBIAN_FRONTEND=noninteractive "${apt[@]}" --no-download "${install[@]}" "$@" </dev/null ||
+        { error "APT could not install $*. See the package error above."; return 1; }
+    hash -r
+}
+
+require_tools() {
+    local item package
+    local -a missing=()
+    for item in "$@"; do
+        if ! command -v "${item%%:*}" >/dev/null; then
+            package=${item#*:}
+            [[ " ${missing[*]} " == *" $package "* ]] || missing+=("$package")
+        fi
+    done
+    ((${#missing[@]})) || return 0
+    install_missing "${missing[@]}" || return 1
+    for item in "$@"; do
+        command -v "${item%%:*}" >/dev/null ||
+            { error "Still missing: ${item%%:*}"; return 1; }
+    done
+}
+
+ensure_resolved() {
+    local answer state
+    [[ -d /run/systemd/system ]] ||
+        { error 'systemd is not running. Cannot start the linked DNS resolver.'; return 1; }
+    require_tools systemctl:systemd || return 1
+    systemctl is-active --quiet systemd-resolved && return 0
+    state=$(systemctl show -p LoadState systemd-resolved.service) || return 1
+    case $state in
+        LoadState=not-found)
+            # Older distributions bundle resolved with systemd.
+            if ((systemd_version >= 251)); then
+                install_missing systemd-resolved || return 1
+            else
+                install_missing systemd || return 1
+            fi ;;
+        LoadState=loaded) ;;
+        *) error "Cannot start systemd-resolved: $state"; return 1 ;;
+    esac
+    systemctl is-active --quiet systemd-resolved && return 0
+    read -r -p 'Enable and start the inactive systemd-resolved service? [y/N]: ' answer || return 1
+    [[ $answer == [yY] || ${answer,,} == yes ]] || return 1
+    if ! systemctl enable --now systemd-resolved || ! systemctl is-active --quiet systemd-resolved; then
+        error 'Could not start systemd-resolved. Check systemctl status systemd-resolved.'
+        return 1
+    fi
+}
 
 backup_dir() {
     (umask 077; mkdir -p /var/backups/x2tools) || return 1
@@ -53,6 +119,7 @@ network_version() {
 select_network() {
     local device profile i
     local -a profiles=() labels=()
+    require_tools systemctl:systemd networkctl:systemd ip:iproute2 sed:sed || return 1
     systemctl is-active --quiet systemd-networkd ||
         { error 'This option requires an active systemd-networkd service.'; return 1; }
     interfaces=()
@@ -84,7 +151,9 @@ select_network() {
 }
 
 reload_network() {
-    if ((systemd_version >= 244)); then
+    if [[ $kind == resolved ]]; then
+        systemctl restart systemd-resolved
+    elif ((systemd_version >= 244)); then
         networkctl reload
     else
         systemctl restart systemd-networkd
@@ -133,13 +202,17 @@ normalize_ip() {
 
 network_matches() {
     local device active actual server normalized
-    local -a listed=() configured=()
-    for device in "${network_devices[@]}"; do
+    local -a listed=() configured=() devices=("${network_devices[@]}")
+    if [[ $kind == resolved ]]; then devices=(global); fi
+    for device in "${devices[@]}"; do
         if [[ $kind == mtu ]]; then
             IFS= read -r actual < "/sys/class/net/$device/mtu" || return 1
             [[ $actual == "$mtu" ]] || return 1
         else
-            if command -v resolvectl >/dev/null; then
+            if [[ $kind == resolved ]]; then
+                active=$(resolvectl dns) || return 1
+                active=$(awk '/^Global:/ {sub(/^Global:/,""); print}' <<< "$active")
+            elif command -v resolvectl >/dev/null; then
                 active=$(resolvectl dns "$device") || return 1
                 active=${active#*:}
             else
@@ -166,7 +239,9 @@ save_network() (
     local kind=$1 content=$2 target="$network_dir/zz-x2tools-$1.conf"
     local backup original='' staging mode attempt device index metadata=''
     local interrupted=0
-    if ((systemd_version < 232)); then
+    if [[ $kind == resolved ]]; then
+        target=/etc/systemd/resolved.conf.d/zz-x2tools-dns.conf
+    elif ((systemd_version < 232)); then
         target="/etc/systemd/network/${network_file##*/}"
     fi
     printf '\nPersistent configuration: %s\n' "$target"
@@ -181,7 +256,7 @@ save_network() (
     staging=$(mktemp -d) || return 1
     trap 'rm -rf -- "$staging"' EXIT
     trap 'interrupted=1' INT TERM
-    if ((systemd_version < 232)); then
+    if [[ $kind != resolved ]] && ((systemd_version < 232)); then
         # Older networkd reads no .network.d files; preserve the base profile.
         local begin="# BEGIN X2Tools $kind" end="# END X2Tools $kind"
         awk -v begin="$begin" -v end="$end" '
@@ -243,7 +318,7 @@ save_file_dns() (
             error "$target is a mount point. Set persistent DNS through the VPS or container configuration."
             return 1
         fi
-        if systemctl is-active --quiet NetworkManager ||
+        if systemctl is-active --quiet NetworkManager 2>/dev/null ||
             pgrep -x 'dhcpcd|udhcpc' >/dev/null ||
             grep -Eiq '(generated|managed) by (NetworkManager|dhcpcd|resolvconf|cloud-init)' "$target" 2>/dev/null; then
             error "$target is managed by another service. Configure DNS in that service to keep changes after reboot."
@@ -319,7 +394,7 @@ EOF
 )
 
 dns_menu() {
-    local resolver version_section content address input answer
+    local resolver version_section content address input
     local -a servers presets=(
         '1.1.1.1 1.0.0.1' '8.8.8.8 8.8.4.4' '9.9.9.9 149.112.112.112'
         '178.22.122.100 185.51.200.2' '10.202.10.10 10.202.10.11'
@@ -341,22 +416,24 @@ dns_menu() {
         fi
     done
     if [[ ! -L /etc/resolv.conf ]]; then
+        require_tools mountpoint:util-linux pgrep:procps || return 1
         save_file_dns /etc/resolv.conf static
         return $?
     fi
     resolver=$(realpath -m /etc/resolv.conf) || return 1
     case $resolver in
         /run/systemd/resolve/stub-resolv.conf|/run/systemd/resolve/resolv.conf|/usr/lib/systemd/resolv.conf)
-            select_network || return 0
-            if ! systemctl is-active --quiet systemd-resolved; then
-                printf '/etc/resolv.conf points to systemd-resolved, but the service is inactive.\n'
-                read -r -p 'Enable and start systemd-resolved? [y/N]: ' answer || return 0
-                [[ $answer == [yY] || ${answer,,} == yes ]] || return 0
-                systemctl cat systemd-resolved >/dev/null &&
-                    systemctl enable --now systemd-resolved || return 1
-            fi ;;
+            ensure_resolved || return 1
+            if ! systemctl is-active --quiet systemd-networkd && command -v resolvectl >/dev/null; then
+                printf 'Using global systemd-resolved settings. Specific per-link DNS routes still take priority.\n'
+                printf -v content '[Resolve]\nDNS=\nDNS=%s\nDomains=~.' "${servers[*]}"
+                save_network resolved "$content"
+                return $?
+            fi
+            select_network || return 0 ;;
         /run/resolvconf/resolv.conf)
-            if command -v resolvconf >/dev/null && [[ -d /etc/resolvconf/resolv.conf.d ]]; then
+            require_tools resolvconf:resolvconf || return 1
+            if [[ -d /etc/resolvconf/resolv.conf.d ]]; then
                 save_file_dns /etc/resolvconf/resolv.conf.d/head resolvconf
                 return $?
             fi
@@ -600,7 +677,9 @@ apply_mirror() (
 mirror_menu() {
     local arch root selected index start end measurement speed size elapsed url
     local -a names urls results=() sorted=() mirrors=() labels=()
-    command -v curl >/dev/null || { error 'curl is required for mirror testing.'; return 1; }
+    require_tools curl:curl dpkg:dpkg apt-get:apt tee:coreutils || return 1
+    [[ -s /etc/ssl/certs/ca-certificates.crt ]] || install_missing ca-certificates || return 1
+    [[ -x /usr/lib/apt/methods/https ]] || install_missing apt-transport-https || return 1
     arch=$(dpkg --print-architecture) || return 1
     [[ $codename =~ ^[a-z0-9-]+$ && $arch =~ ^[a-z0-9-]+$ ]] ||
         { error 'The distribution codename or APT architecture is unknown.'; return 1; }
@@ -650,6 +729,10 @@ main() {
     local choice distro codename systemd_version version_id
     local network_dir network_file
     local -a network_devices interfaces
+    if [[ ${1:-} == --version ]]; then
+        printf 'X2Tools %s\n' "$X2_VERSION"
+        return 0
+    fi
     if [[ ${1:-} == --help || ${1:-} == -h ]]; then
         printf 'X2Tools: persistent DNS, APT mirror and MTU settings for Ubuntu and Debian.\nUsage: sudo bash x2tools.sh\n'
         return 0
@@ -674,10 +757,11 @@ main() {
             ubuntu:16.04) codename=xenial ;;
         esac
     fi
-    systemd_version=$(network_version) || systemd_version=0
+    require_tools flock:util-linux awk:mawk cmp:diffutils grep:grep mktemp:coreutils || return 1
+    systemd_version=$(network_version 2>/dev/null) || systemd_version=0
     exec 9>/run/lock/x2tools.lock || return 1
     flock -n 9 || { error 'X2Tools is already running.'; return 1; }
-    while choose "X2Tools | $distro ${codename:-${VERSION_ID:-}}" \
+    while choose "X2Tools $X2_VERSION | $distro ${codename:-${VERSION_ID:-}}" \
         'Change DNS (preset or manual)' 'Benchmark and change APT mirror' 'Change network MTU'; do
         case $choice in
             1) dns_menu ;;
